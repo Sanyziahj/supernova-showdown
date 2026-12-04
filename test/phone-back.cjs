@@ -47,9 +47,18 @@ async function boot(browser, width, height) {
 }
 
 async function box(page, sel) {
-  const b = await page.locator(sel).first().boundingBox();
-  if (!b) throw new Error('missing box ' + sel);
-  return { x: b.x + b.width / 2, y: b.y + b.height / 2, b };
+  const start = Date.now();
+  while (Date.now() - start < 1000) {
+    const b = await page.evaluate((sel) => {
+      const el = [...document.querySelectorAll(sel)].find((e) => e.getBoundingClientRect().width > 2);
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height };
+    }, sel);
+    if (b) return { x: b.x, y: b.y, b };
+    await sleep(page, 40);
+  }
+  throw new Error('missing box ' + sel);
 }
 
 async function tap(page, sel) {
@@ -63,6 +72,35 @@ async function hold(page, sel, ms) {
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y, id: 1 }] });
   await sleep(page, ms);
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+}
+
+// The live pad is one 8-way rocker. Direction checks press a sector of that rocker.
+async function rockPoint(page, dir) {
+  const r = await page.evaluate(() => {
+    const el = document.getElementById('srup-rock');
+    if (!el) return null;
+    const b = el.getBoundingClientRect();
+    return { cx: b.x + b.width / 2, cy: b.y + b.height / 2, w: b.width, h: b.height };
+  });
+  if (!r || r.w < 2) throw new Error('missing 8-way rocker');
+  const k = r.w * 0.32;
+  const off = { right: [k, 0], left: [-k, 0], down: [0, k], up: [0, -k] }[dir];
+  if (!off) throw new Error('unknown rocker sector ' + dir);
+  return { x: r.cx + off[0], y: r.cy + off[1], rock: r };
+}
+
+async function tapDir(page, dir) {
+  const pt = await rockPoint(page, dir);
+  await page.touchscreen.tap(pt.x, pt.y);
+}
+
+async function holdDir(page, dir, ms) {
+  const pt = await rockPoint(page, dir);
+  const cdp = page.__cdp;
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: pt.x, y: pt.y, id: 1 }] });
+  await sleep(page, ms);
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  return pt;
 }
 
 async function snap(page) {
@@ -155,7 +193,7 @@ async function layoutAudit(page, tag, safe) {
         x: r.x, y: r.y, width: r.width, height: r.height,
       };
     };
-    const nodes = [...document.querySelectorAll('#srml-menu .srml-b, #srml-dir .srml-b, #srml-act .srml-b')].filter(vis);
+    const nodes = [...document.querySelectorAll('#srml-menu .srml-b, #srml-dir .srml-b, #srml-act .srml-b, #srup-rock')].filter(vis);
     const canvas = pick(document.querySelector('#game'));
     const helpEl = document.querySelector('#help');
     const help = helpEl && vis(helpEl) ? pick(helpEl) : null;
@@ -182,6 +220,10 @@ async function layoutAudit(page, tag, safe) {
   ok(tag + ' BACK START OK ATTACK JUMP SPECIAL labeled',
     labels.includes('BACK') && labels.includes('START') && labels.includes('OK') && labels.includes('ATTACK') && labels.includes('JUMP') && labels.includes('SPECIAL'),
     labels);
+  const rocks = data.buttons.filter((b) => b.id === 'srup-rock');
+  ok(tag + ' one 8-way rocker instead of four arrow buttons',
+    rocks.length === 1 && rocks[0].width >= 96 && rocks[0].height >= 96 && Math.abs(rocks[0].width - rocks[0].height) < 8,
+    rocks.map((b) => [b.width, b.height]));
 
   const viewSafe = safe
     ? { x: safe.left, y: safe.top, r: data.vw - safe.right, b: data.vh - safe.bottom }
@@ -212,7 +254,6 @@ async function layoutAudit(page, tag, safe) {
   const pressedProblems = [];
   const sels = [
     '[data-srml=back]', '[data-b=start]', '[data-srml=ok]',
-    '[data-b=up]', '[data-b=left]', '[data-b=right]', '[data-b=down]',
     '[data-b=attack]', '[data-b=jump]', '[data-b=special]',
   ];
   for (const sel of sels) {
@@ -318,14 +359,14 @@ async function runPhone(browser, width, height, tag) {
   // Title selection: D-pad changes rider, BACK does not launch or attack.
   await armAtk(page);
   const rider0 = (await snap(page)).rider;
-  await tap(page, '[data-b=right]');
+  await tapDir(page, 'right');
   await sleep(page, 80);
   const afterRight = await snap(page);
-  ok(tag + ' d-pad selects next rider', afterRight.rider === (rider0 + 1) % 4 && afterRight.state === 'title', afterRight);
-  await tap(page, '[data-b=left]');
+  ok(tag + ' rocker selects next rider', afterRight.rider === (rider0 + 1) % 4 && afterRight.state === 'title', afterRight);
+  await tapDir(page, 'left');
   await sleep(page, 80);
-  ok(tag + ' d-pad selects previous rider', (await snap(page)).rider === rider0, await snap(page));
-  await tap(page, '[data-b=right]');
+  ok(tag + ' rocker selects previous rider', (await snap(page)).rider === rider0, await snap(page));
+  await tapDir(page, 'right');
   await sleep(page, 40);
   const chosen = (await snap(page)).rider;
   await armAtk(page);
@@ -367,10 +408,10 @@ async function runPhone(browser, width, height, tag) {
   // Pause / resume.
   const before = await snap(page);
   await armAtk(page);
-  await tap(page, '[data-srml=back]');
+  await tap(page, '[data-b=start]');
   await sleep(page, 120);
   s = await snap(page);
-  ok(tag + ' BACK pauses level 1 without attack or progress loss',
+  ok(tag + ' PAUSE pauses level 1 without attack or progress loss',
     s.paused && s.state === 'play' && s.level === 0 && s.hp === before.hp && s.score === before.score && s.lives === before.lives && s.back === 'RESUME' && !(await sawAtk(page)) && Math.abs(s.x - before.x) < 1,
     { before, s, saw: await sawAtk(page) });
   await sleep(page, 350);
@@ -382,7 +423,7 @@ async function runPhone(browser, width, height, tag) {
   await page.evaluate(() => { __SN.G.paused = false; __SN.P.state = 'idle'; });
   await armAtk(page);
   {
-    const pt = await box(page, '[data-srml=back]');
+    const pt = await box(page, '[data-b=start]');
     await page.__cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: pt.x, y: pt.y, id: 1 }] });
     await sleep(page, 80);
     const mid = await snap(page);
@@ -391,13 +432,13 @@ async function runPhone(browser, width, height, tag) {
     await page.__cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     await sleep(page, 120);
     const up = await snap(page);
-    ok(tag + ' holding BACK pauses once and release does not resume or attack',
+    ok(tag + ' holding PAUSE pauses once and release does not resume or attack',
       mid.paused && late.paused && up.paused && up.state === 'play' && !(await sawAtk(page)),
       { mid: mid.paused, late: late.paused, up: up.paused, saw: await sawAtk(page) });
   }
 
   const frozen = await snap(page);
-  await hold(page, '[data-b=right]', 350);
+  await holdDir(page, 'right', 350);
   s = await snap(page);
   ok(tag + ' paused level 1 does not move', s.paused && Math.abs(s.x - frozen.x) < 0.6, { frozen, s });
 
@@ -415,16 +456,20 @@ async function runPhone(browser, width, height, tag) {
   await tap(page, '[data-b=start]');
   await sleep(page, 150);
   ok(tag + ' START resumes', (await snap(page)).paused === false, await snap(page));
-  await tap(page, '[data-srml=ok]');
+  ok(tag + ' OK stays off the play screen', await page.evaluate(() => {
+    const e = document.querySelector('[data-srml=ok]');
+    return !!(e && e.getBoundingClientRect().width < 2);
+  }));
+  await tap(page, '[data-b=start]');
   await sleep(page, 150);
-  ok(tag + ' OK pauses', (await snap(page)).paused === true, await snap(page));
-  await tap(page, '[data-srml=back]');
+  await armAtk(page);
+  await tap(page, '[data-srml=ok]');
   await sleep(page, 120);
-  ok(tag + ' BACK resumes after OK pause', (await snap(page)).paused === false, await snap(page));
+  ok(tag + ' OK resumes a pause without attacking', (await snap(page)).paused === false && (await snap(page)).state === 'play' && !(await sawAtk(page)), await snap(page));
 
   // Real movement and attack.
   const x0 = (await snap(page)).x;
-  await hold(page, '[data-b=right]', 280);
+  await holdDir(page, 'right', 280);
   const x1 = (await snap(page)).x;
   ok(tag + ' d-pad still moves in level 1', x1 > x0 + 8, { x0, x1 });
   await armAtk(page);
@@ -598,7 +643,7 @@ async function perf(browser) {
     window.__atkWatch = setInterval(watch, 8);
   });
 
-  const right = await box(page, '[data-b=right]');
+  const right = await rockPoint(page, 'right');
   const atk = await box(page, '[data-b=attack]');
   const xStart = (await snap(page)).x;
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: right.x, y: right.y, id: 1 }] });
